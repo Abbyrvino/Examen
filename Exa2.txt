@@ -1,0 +1,161 @@
+USE master;
+GO
+
+-- 1. LIMPIEZA INICIAL
+IF EXISTS (SELECT name FROM sys.databases WHERE name = N'Examen')
+BEGIN
+    ALTER DATABASE [Examen] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE [Examen];
+END
+GO
+
+CREATE DATABASE [Examen];
+GO
+
+USE [Examen];
+GO
+
+-- ==========================================================
+-- 2. DIMENSIONES
+-- ==========================================================
+
+-- ----------------------------------------------------------
+-- 2.1 Dimensión Tiempo (Optimizada 1900 + 2020-2030)
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimTiempo (
+    TiempoKey INT PRIMARY KEY,              -- Key: 20240101
+    Fecha DATE NOT NULL UNIQUE,
+    Anio SMALLINT NOT NULL,
+    Trimestre TINYINT NOT NULL,
+    NombreMes NVARCHAR(20) NOT NULL,
+    DiaSemana NVARCHAR(20) NOT NULL,
+    SemanaDelAnio TINYINT NOT NULL,
+    DiaDelAnio SMALLINT NOT NULL
+);
+GO
+
+-- Insertamos valor por defecto (1900-01-01) para fechas nulas
+INSERT INTO dbo.dimTiempo VALUES (19000101, '1900-01-01', 1900, 1, 'Desconocido', 'Desconocido', 1, 1);
+
+-- Generamos fechas automáticas del 2020 al 2030
+DECLARE @FechaInicio DATE = '2020-01-01';
+DECLARE @FechaFin DATE = '2030-12-31'; -- Rango extendido por seguridad
+
+WHILE @FechaInicio <= @FechaFin
+BEGIN
+    INSERT INTO dbo.dimTiempo VALUES (
+        CAST(CONVERT(VARCHAR(8), @FechaInicio, 112) AS INT),
+        @FechaInicio,
+        YEAR(@FechaInicio),
+        DATEPART(QUARTER, @FechaInicio),
+        UPPER(LEFT(FORMAT(@FechaInicio, 'MMMM', 'es-ES'), 1)) + SUBSTRING(FORMAT(@FechaInicio, 'MMMM', 'es-ES'), 2, 20),
+        UPPER(LEFT(FORMAT(@FechaInicio, 'dddd', 'es-ES'), 1)) + SUBSTRING(FORMAT(@FechaInicio, 'dddd', 'es-ES'), 2, 20),
+        DATEPART(WEEK, @FechaInicio),
+        DATEPART(DAYOFYEAR, @FechaInicio)
+    );
+    SET @FechaInicio = DATEADD(DAY, 1, @FechaInicio);
+END
+GO
+
+-- ----------------------------------------------------------
+-- 2.2 Dimensión Canal (Simplificada)
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimCanal (
+    CanalKey INT IDENTITY(1,1) PRIMARY KEY,
+    NombreCanal NVARCHAR(100) NOT NULL
+);
+GO
+SET IDENTITY_INSERT dbo.dimCanal ON;
+INSERT INTO dbo.dimCanal (CanalKey, NombreCanal) VALUES (0, 'Desconocido');
+SET IDENTITY_INSERT dbo.dimCanal OFF;
+GO
+
+-- ----------------------------------------------------------
+-- 2.3 Dimensión Categoria (Simplificada)
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimCategoria (
+    CategoriaKey INT IDENTITY(1,1) PRIMARY KEY,
+    NombreCategoria NVARCHAR(150) NOT NULL
+);
+GO
+SET IDENTITY_INSERT dbo.dimCategoria ON;
+INSERT INTO dbo.dimCategoria (CategoriaKey, NombreCategoria) VALUES (0, 'Desconocida');
+SET IDENTITY_INSERT dbo.dimCategoria OFF;
+GO
+
+-- ----------------------------------------------------------
+-- 2.4 Dimensión Sucursal (NUEVA)
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimSucursal (
+    SucursalKey INT IDENTITY(1,1) PRIMARY KEY,
+    SucursalId_Origen INT NOT NULL,
+    NombreSucursal NVARCHAR(100) NOT NULL
+);
+GO
+SET IDENTITY_INSERT dbo.dimSucursal ON;
+INSERT INTO dbo.dimSucursal (SucursalKey, SucursalId_Origen, NombreSucursal) VALUES (0, 0, 'Sin Sucursal');
+SET IDENTITY_INSERT dbo.dimSucursal OFF;
+GO
+
+-- ----------------------------------------------------------
+-- 2.5 Dimensión Persona
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimPersona (
+    PersonaKey INT IDENTITY(1,1) PRIMARY KEY,
+    PersonaId_Origen BIGINT NOT NULL, 
+    NombreCompleto NVARCHAR(150),
+    Genero CHAR(1) DEFAULT 'U'
+);
+GO
+SET IDENTITY_INSERT dbo.dimPersona ON;
+INSERT INTO dbo.dimPersona (PersonaKey, PersonaId_Origen, NombreCompleto, Genero) VALUES (0, 0, 'Desconocido', 'U');
+SET IDENTITY_INSERT dbo.dimPersona OFF;
+GO
+
+-- ----------------------------------------------------------
+-- 2.6 Dimensión Cliente
+-- ----------------------------------------------------------
+CREATE TABLE dbo.dimCliente (
+    ClienteKey INT IDENTITY(1,1) PRIMARY KEY,
+    ClienteId_Origen BIGINT NOT NULL,
+    TipoCliente NVARCHAR(50), 
+    EstadoKYC NVARCHAR(50)
+);
+GO
+SET IDENTITY_INSERT dbo.dimCliente ON;
+INSERT INTO dbo.dimCliente (ClienteKey, ClienteId_Origen, TipoCliente, EstadoKYC) VALUES (0, 0, 'Sin Cliente', 'N/A');
+SET IDENTITY_INSERT dbo.dimCliente OFF;
+GO
+
+-- ==========================================================
+-- 3. TABLA DE HECHOS (FACT TABLE) ACTUALIZADA
+-- ==========================================================
+CREATE TABLE dbo.factReclamos (
+    -- Foreign Keys
+    ReclamoKey BIGINT IDENTITY(1,1) PRIMARY KEY,
+    TiempoKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimTiempo(TiempoKey),
+    ClienteKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimCliente(ClienteKey),
+    PersonaKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimPersona(PersonaKey),
+    CategoriaKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimCategoria(CategoriaKey),
+    CanalKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimCanal(CanalKey),
+    SucursalKey INT NOT NULL FOREIGN KEY REFERENCES dbo.dimSucursal(SucursalKey), -- <--- NUEVA
+
+    -- Measures (Indicadores)
+    Cantidad INT DEFAULT 1, 
+    
+    -- Eficiencia Básica (Días)
+    DiasResolucion INT DEFAULT 0, 
+
+    -- Eficiencia Exacta (Horas) - NUEVO
+    HorasResolucion DECIMAL(10, 2) DEFAULT 0,
+
+    -- Estados (Carga)
+    EsPendiente INT DEFAULT 0, -- Sin respuesta
+
+    -- Estados (Eficacia)
+    EsCerrado INT DEFAULT 0,   -- Con respuesta
+    
+    -- Calidad de Resolución (De los cerrados, ¿fue bueno?) - NUEVO
+    EsFavorable INT DEFAULT 0  -- 1 = Resuelto bien, 0 = Rechazado
+);
+GO
